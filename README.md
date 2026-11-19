@@ -5,7 +5,7 @@ uv run python src/edge_traffic_platform/minimal_train.py
 
 (マルチエージェント時)
 export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
-uv run python src/edge_traffic_platform/kousaten5_agent.py
+uv run python src/edge_traffic_platform/Kirishima_agent.py
 
 
 sumo-gui
