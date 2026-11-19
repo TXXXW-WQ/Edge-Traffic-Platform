@@ -12,8 +12,14 @@ sumo-gui
 学習前
 uv run python src/edge_traffic_platform/minimal_gui_check.py --random
 
+学習前（事故あり）
+uv run python src/edge_traffic_platform/minimal_gui_check.py --random --accident
+
 学習後
 uv run python src/edge_traffic_platform/minimal_gui_check.py
+
+学習後（事故あり）
+uv run python src/edge_traffic_platform/minimal_gui_check.py --accident
 
 ※GUIがうまく起動しないはWSLを再起動！
 
@@ -28,17 +34,17 @@ uv run python "$SUMO_HOME/tools/randomTrips.py" \
   -p 1.0
   
 
-  Kirishima.net.xml用のrouteファイル生成
-  export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
-  uv run python "$SUMO_HOME/tools/randomTrips.py" \
-    -n src/sumo/Kirishima.net.xml \
-    -o src/sumo/trips.trips.xml \
-    -r src/sumo/Kirishima.rou.xml \
-    -e 1000 \
-    -p 1.0 \
-    --fringe-factor 10 \
-    --min-distance 300 \
-    --lanes \
-    --speed-exponent 2.0 \
-    --remove-loops \
-    --validate
+Kirishima.net.xml用のrouteファイル生成
+export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
+uv run python "$SUMO_HOME/tools/randomTrips.py" \
+  -n src/sumo/Kirishima.net.xml \
+  -o src/sumo/trips.trips.xml \
+  -r src/sumo/Kirishima.rou.xml \
+  -e 1000 \
+  -p 1.0 \
+  --fringe-factor 10 \
+  --min-distance 300 \
+  --lanes \
+  --speed-exponent 2.0 \
+   --remove-loops \
+  --validate

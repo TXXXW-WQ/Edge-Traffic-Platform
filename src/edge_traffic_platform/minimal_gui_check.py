@@ -1,9 +1,18 @@
 import argparse
 from pathlib import Path
+import sys
 import xml.etree.ElementTree as ET
 from stable_baselines3 import DQN
 import sumo_rl
 import supersuit as ss
+
+# 同じディレクトリにある accident.py / controller.py を確実に読み込めるようにする
+CURRENT_DIR = Path(__file__).resolve().parent
+if str(CURRENT_DIR) not in sys.path:
+  sys.path.insert(0, str(CURRENT_DIR))
+
+from accident import trigger_accident
+from controller import SupervisoryMonitor
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -11,12 +20,20 @@ parser.add_argument(
     action="store_true",
     help="学習済みモデルを使わず、ランダム行動(学習前相当)で動かす",
 )
+parser.add_argument(
+    "--accident",
+    nargs="?",
+    const=True,
+    default=False,
+    type=lambda x: str(x).lower() in ("true", "1", "yes"),
+    help="シミュレーション中に事故を発生させ、監視層を有効化する",
+)
 args = parser.parse_args()
 
 log_dir = Path("logs")
+log_dir.mkdir(exist_ok=True)
 tripinfo_path = log_dir / "tripinfo.xml"
 
-# 1. tripinfo出力を追加して環境を構築
 env = sumo_rl.parallel_env(
     net_file="src/sumo/Kirishima.net.xml",
     route_file="src/sumo/Kirishima.rou.xml",
@@ -26,16 +43,22 @@ env = sumo_rl.parallel_env(
     additional_sumo_cmd=f"--delay 0 --tripinfo-output {tripinfo_path}",
 )
 
-# 2. 学習時と同じ前処理（パディング）を適用
 env = ss.pad_observations_v0(env)
 env = ss.pad_action_space_v0(env)
 
-# モデルの読み込み
 dqn_dir = Path("dqn")
 model = None if args.random else DQN.load(dqn_dir / "dqn_multiagent_test.zip")
 
+monitor = SupervisoryMonitor(
+    enabled=args.accident,
+    hold_steps=12,
+    min_stopped_steps=1,
+)
+
 observations, infos = env.reset()
+monitor.reset()
 done = False
+step = 0
 
 while not done:
   actions = {}
@@ -47,12 +70,17 @@ while not done:
     actions[agent_id] = int(action)
 
   observations, rewards, terminations, truncations, infos = env.step(actions)
+
+  if args.accident:
+    trigger_accident(step=step, accident_step=20, duration=300)
+
+  monitor.step(current_step=step)
+
+  step += 1
   done = all(terminations.values()) or all(truncations.values())
 
-# SUMOを閉じてtripinfo.xmlの書き込みを完了させる
 env.close()
 
-# 3. tripinfo.xml から車両1台あたりの平均待ち時間を集計
 waiting_times = []
 if tripinfo_path.exists():
   tree = ET.parse(tripinfo_path)
@@ -65,8 +93,11 @@ mean_waiting_time = (
 )
 
 mode = "random (学習前相当)" if args.random else "trained (学習後)"
-print(f"mode: {mode}")
+accident_status = "あり" if args.accident else "なし"
+print(f"mode: {mode} / accident: {accident_status}")
 print(
     f"車両1台あたりの平均待ち時間: {mean_waiting_time:.2f} 秒 (完了車両数:"
     f" {len(waiting_times)} 台)"
 )
+if args.accident:
+  print(f"監視層の介入回数: {monitor.intervention_count} 回")
