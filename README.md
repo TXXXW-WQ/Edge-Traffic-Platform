@@ -22,8 +22,23 @@ routeファイルを生成
 ※-pの値を変更することで交通量を変更(p秒に一台)
 export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
 uv run python "$SUMO_HOME/tools/randomTrips.py" \
-  -n src/sumo/kousaten5.net.xml \
-  -r src/sumo/kousaten5.rou.xml \
+  -n src/sumo/Kirishima.net.xml \
+  -r src/sumo/Kirishima.rou.xml \
   -e 1000 \
   -p 1.0
   
+
+  Kirishima.net.xml用のrouteファイル生成
+  export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
+  uv run python "$SUMO_HOME/tools/randomTrips.py" \
+    -n src/sumo/Kirishima.net.xml \
+    -o src/sumo/trips.trips.xml \
+    -r src/sumo/Kirishima.rou.xml \
+    -e 1000 \
+    -p 1.0 \
+    --fringe-factor 10 \
+    --min-distance 300 \
+    --lanes \
+    --speed-exponent 2.0 \
+    --remove-loops \
+    --validate
