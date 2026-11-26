@@ -35,12 +35,12 @@ log_dir.mkdir(exist_ok=True)
 tripinfo_path = log_dir / "tripinfo.xml"
 
 env = sumo_rl.parallel_env(
-    net_file="src/sumo/Kirishima.net.xml",
-    route_file="src/sumo/Kirishima.rou.xml",
+    net_file="src/sumo/kousaten5.net.xml",
+    route_file="src/sumo/kousaten5.rou.xml",
     use_gui=True,
     num_seconds=1000,
     reward_fn="diff-waiting-time",
-    additional_sumo_cmd=f"--delay 0 --tripinfo-output {tripinfo_path}",
+    additional_sumo_cmd=f"--delay 100 --tripinfo-output {tripinfo_path}",
 )
 
 env = ss.pad_observations_v0(env)
