@@ -7,6 +7,7 @@ uv run python src/edge_traffic_platform/minimal_train.py
 export SUMO_HOME="$(uv run python -c 'import sumo; print(sumo.SUMO_HOME)')"
 uv run python src/edge_traffic_platform/Kirishima_agent.py
 
+※ローカルで学習を実行する際はローカルが最新かどうか確認すること
 
 sumo-gui
 学習前
