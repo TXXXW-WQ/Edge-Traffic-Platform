@@ -6,7 +6,6 @@ from stable_baselines3 import DQN
 import sumo_rl
 import supersuit as ss
 
-# 同じディレクトリにある accident.py / controller.py を確実に読み込めるようにする
 CURRENT_DIR = Path(__file__).resolve().parent
 if str(CURRENT_DIR) not in sys.path:
   sys.path.insert(0, str(CURRENT_DIR))
@@ -43,11 +42,12 @@ env = sumo_rl.parallel_env(
     additional_sumo_cmd=f"--delay 100 --tripinfo-output {tripinfo_path}",
 )
 
-env = ss.pad_observations_v0(env)
-env = ss.pad_action_space_v0(env)
-
-dqn_dir = Path("dqn")
-model = None if args.random else DQN.load(dqn_dir / "dqn_multiagent_test.zip")
+# ------------------------------------------------------------------
+# 重要修正: sumo_rl の内部環境 (SumoEnvironment) の _sumo_step にフックを入れ、
+# delta_time (5秒) の「毎1秒ステップ」ごとに監視層の赤固定を最優先適用する
+# ------------------------------------------------------------------
+raw_sumo_env = env.unwrapped.env  # SumoEnvironment インスタンス
+original_sumo_step = raw_sumo_env._sumo_step
 
 monitor = SupervisoryMonitor(
     enabled=args.accident,
@@ -55,12 +55,38 @@ monitor = SupervisoryMonitor(
     min_stopped_steps=1,
 )
 
+current_rl_step = 0
+
+
+def hooked_sumo_step():
+  # RLエージェントの信号設定の直後・traci.simulationStep() の直前に赤固定を上書き
+  if args.accident:
+    monitor.step(current_step=current_rl_step)
+  original_sumo_step()
+
+
+raw_sumo_env._sumo_step = hooked_sumo_step
+# ------------------------------------------------------------------
+
+env = ss.pad_observations_v0(env)
+env = ss.pad_action_space_v0(env)
+
+dqn_dir = Path("dqn")
+model = None if args.random else DQN.load(dqn_dir / "dqn_multiagent_test.zip")
+
 observations, infos = env.reset()
 monitor.reset()
 done = False
 step = 0
 
 while not done:
+  current_rl_step = step
+
+  # 1. env.step() の「前」に事故を発生させる（発生した瞬間のステップから即座に赤固定するため）
+  if args.accident:
+    trigger_accident(step=step, accident_step=20, duration=300)
+
+  # 2. RLエージェントの行動決定
   actions = {}
   for agent_id, obs in observations.items():
     if model is None:
@@ -69,12 +95,8 @@ while not done:
       action, _ = model.predict(obs, deterministic=True)
     actions[agent_id] = int(action)
 
+  # 3. 環境ステップ実行（内部の毎ティックで hooked_sumo_step 経由で monitor.step が呼ばれる）
   observations, rewards, terminations, truncations, infos = env.step(actions)
-
-  if args.accident:
-    trigger_accident(step=step, accident_step=20, duration=300)
-
-  monitor.step(current_step=step)
 
   step += 1
   done = all(terminations.values()) or all(truncations.values())

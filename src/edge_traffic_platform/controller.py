@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-import math
 import traci
 
 
@@ -11,111 +10,93 @@ class SignalLockRecord:
 
 
 class SupervisoryMonitor:
-  """
-    上位の監視層（Supervisory Layer）。
-    事故停止中の車両レーンおよびその対向レーンへ流入する信号リンクを検知し、
-    一定ステップ間 'r'（赤）に固定する。
-    """
 
   def __init__(
       self,
       enabled: bool = True,
       hold_steps: int = 12,
       min_stopped_steps: int = 1,
-      opposite_max_dist: float = 25.0,
   ):
     self.enabled = enabled
     self.hold_steps = hold_steps
     self.min_stopped_steps = min_stopped_steps
-    self.opposite_max_dist = opposite_max_dist
-
-    self._stopped_streak: dict[str, int] = {}
-    self._locked_signals: dict[str, SignalLockRecord] = {}
-    self._lane_cache: dict[str, set[str]] = {}
-    self.intervention_count: int = 0
-    self.event_logs: list[dict] = []
+    self.reset()
 
   def reset(self):
-    """エピソード開始時に監視層の状態を初期化する。"""
-    self._stopped_streak.clear()
-    self._locked_signals.clear()
-    self._lane_cache.clear()
+    self._locked_signals: dict[str, SignalLockRecord] = {}
+    self._last_accident_lanes: set[str] = set()
     self.intervention_count = 0
-    self.event_logs.clear()
+    self.event_logs: list[dict] = []
+
+  def _detect_accident_lanes(self) -> set[str]:
+    """SUMOの停止状態(isStopped)から事故レーンを検知する。"""
+    accident_lanes: set[str] = set()
+
+    for veh_id in traci.vehicle.getIDList():
+      try:
+        if traci.vehicle.isStopped(veh_id):
+          lane_id = traci.vehicle.getLaneID(veh_id)
+          if lane_id and not lane_id.startswith(":"):
+            accident_lanes.add(lane_id)
+      except traci.exceptions.TraCIException:
+        continue
+
+    return accident_lanes
 
   @staticmethod
-  def _lane_vector_and_mid(lane_id: str):
-    """レーンの単位方向ベクトル (dx, dy) と中点 (mx, my) を返す。"""
-    shape = traci.lane.getShape(lane_id)
-    if len(shape) < 2:
-      return None
-    x1, y1 = shape[0]
-    x2, y2 = shape[-1]
-    vx, vy = x2 - x1, y2 - y1
-    length = math.hypot(vx, vy)
-    if length < 1e-6:
-      return None
-    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-
-    return (vx / length, vy / length), (mx, my)
-
-  def _find_opposite_lanes(self, target_lane_id: str) -> set[str]:
+  def _get_same_road_lanes(lane_id: str) -> set[str]:
     """
-        指定レーンの対向レーンIDを返す。
-        1. キャッシュがあればそれを返す
-        2. IDの '-' 反転候補があれば追加
-        3. 座標・進行方向ベクトルが逆向きで近いレーンを探索
-        """
-    if target_lane_id in self._lane_cache:
-      return self._lane_cache[target_lane_id]
+    分割された同一方向道路の全レーンを取得する。
+    例: '-E0.70_0' -> base_edge='-E0' -> {'-E0_0', '-E0.70_0'} のように
+    手前の交差点出口から当該事故レーンまでの同一方向セグメントをすべて返す。
+    """
+    if "_" not in lane_id:
+      return {lane_id}
 
-    opposites: set[str] = set()
-    all_lanes = traci.lane.getIDList()
+    edge_id, _lane_idx = lane_id.rsplit("_", 1)
+    base_edge = edge_id.split(".")[0]
 
-    # 1. ID規則（'E2_0' <-> '-E2_0'）での候補
-    if "_" in target_lane_id:
-      edge_id, lane_suffix = target_lane_id.rsplit("_", 1)
-      rev_edge_id = edge_id[1:] if edge_id.startswith("-") else f"-{edge_id}"
-      candidate = f"{rev_edge_id}_{lane_suffix}"
-      if candidate in all_lanes:
-        opposites.add(candidate)
+    same_road_lanes: set[str] = set()
+    for candidate_lane in traci.lane.getIDList():
+      if candidate_lane.startswith(":") or "_" not in candidate_lane:
+        continue
+      cand_edge = candidate_lane.rsplit("_", 1)[0]
+      if cand_edge == base_edge or cand_edge.startswith(f"{base_edge}."):
+        same_road_lanes.add(candidate_lane)
 
-    # 2. 幾何学的な対向レーン探索（逆向きベクトル + 距離が近い）
-    target_info = self._lane_vector_and_mid(target_lane_id)
-    if target_info is not None:
-      (tvx, tvy), (tmx, tmy) = target_info
-      target_edge = traci.lane.getEdgeID(target_lane_id)
+    return same_road_lanes
 
-      for cand_lane in all_lanes:
-        if cand_lane == target_lane_id or cand_lane.startswith(":"):
-          continue
-        if traci.lane.getEdgeID(cand_lane) == target_edge:
-          continue
+  @staticmethod
+  def _find_opposite_lanes(lane_id: str) -> set[str]:
+    """
+    指定レーンの対向レーン群（分割セグメント含む）を返す。
+    例: '-E0.70_0' -> base_edge='-E0' -> 'E0', 'E0.xxx' の全レーン
+    """
+    if "_" not in lane_id:
+      return set()
 
-        cand_info = self._lane_vector_and_mid(cand_lane)
-        if cand_info is None:
-          continue
-        (cvx, cvy), (cmx, cmy) = cand_info
+    edge_id, _lane_idx = lane_id.rsplit("_", 1)
+    base_edge = edge_id.split(".")[0]
+    opp_base = base_edge[1:] if base_edge.startswith("-") else f"-{base_edge}"
 
-        # 内積が -0.7 以下（約135度〜180度の逆方向）を対向方向とみなす
-        dot = tvx * cvx + tvy * cvy
-        dist = math.hypot(tmx - cmx, tmy - cmy)
+    opposite_lanes: set[str] = set()
+    for candidate_lane in traci.lane.getIDList():
+      if candidate_lane.startswith(":") or "_" not in candidate_lane:
+        continue
+      cand_edge = candidate_lane.rsplit("_", 1)[0]
+      if cand_edge == opp_base or cand_edge.startswith(f"{opp_base}."):
+        opposite_lanes.add(candidate_lane)
 
-        if dot <= -0.7 and dist <= self.opposite_max_dist:
-          opposites.add(cand_lane)
-
-    self._lane_cache[target_lane_id] = opposites
-    return opposites
+    return opposite_lanes
 
   @staticmethod
   def _collect_inflow_signal_indices(
       target_lanes: set[str],
+      verbose: bool = False,
   ) -> dict[str, set[int]]:
-    """
-        target_lanes（事故レーン＋対向レーン）へ流入する信号リンクのインデックスを
-        {tls_id: {link_idx, ...}} で返す。
-        """
-    print(f"[対象レーン一覧 ({len(target_lanes)}件)]: {sorted(target_lanes)}")
+    """target_lanes へ流入する信号リンクのインデックスを返す。"""
+    if verbose:
+      print(f"[対象レーン一覧 ({len(target_lanes)}件)]: {sorted(target_lanes)}")
 
     tls_to_indices: dict[str, set[int]] = {}
 
@@ -130,50 +111,48 @@ class SupervisoryMonitor:
           from_lane, to_lane, _via_lane = conn
           if to_lane in target_lanes:
             matched.add(idx)
-            print(
-                f"  -> 信号機 [{tls_id}] (idx={idx}): {from_lane} から対象レーン"
-                f" [{to_lane}] へ流入"
-            )
+            if verbose:
+              print(
+                  f"  -> 信号機 [{tls_id}] (idx={idx}): {from_lane}"
+                  f" から対象レーン [{to_lane}] へ流入"
+              )
 
       if matched:
         tls_to_indices[tls_id] = matched
 
     return tls_to_indices
 
-  def _detect_accident_lanes(self) -> set[str]:
-    """SUMOの停止状態(isStopped)を直接参照して事故レーンを検知する。"""
-    accident_lanes: set[str] = set()
-
-    for veh_id in traci.vehicle.getIDList():
-      try:
-        # <stop> や setStop() による強制停止・事故状態なら True になる
-        if traci.vehicle.isStopped(veh_id):
-          lane_id = traci.vehicle.getLaneID(veh_id)
-          if lane_id and not lane_id.startswith(":"):
-            accident_lanes.add(lane_id)
-      except traci.exceptions.TraCIException:
-        continue
-
-    print(f"🚨 [事故検知] 停止車両レーン: {sorted(accident_lanes)}")
-    return accident_lanes
-
   def step(self, current_step: int):
-    """毎ステップ呼び出し、事故検知・赤固定登録・信号状態の上書き・解除を行う。"""
+    """毎ティック呼び出し、事故検知・赤固定・事故解消時の解除を行う。"""
     if not self.enabled:
       return
 
     accident_lanes = self._detect_accident_lanes()
 
-    if accident_lanes:
+    # 新たな事故レーンが発生（または変化）したときだけログ出力＆対象リンク再計算
+    new_accidents = accident_lanes - self._last_accident_lanes
+    if new_accidents:
+      print(f"🚨 [事故検知] 停止車両レーン: {sorted(accident_lanes)}")
+
       monitored_lanes: set[str] = set(accident_lanes)
       opp_map: dict[str, list[str]] = {}
       for acc_lane in accident_lanes:
+        # 1. 事故レーンと同一道路の分割セグメント（手前の交差点出口 -E0_0 など）を追加
+        same_road = self._get_same_road_lanes(acc_lane)
+        monitored_lanes.update(same_road)
+
+        # 2. 対向レーン（E0_0, E0.xxx_0 など）を追加
         opps = sorted(self._find_opposite_lanes(acc_lane))
         opp_map[acc_lane] = opps
         monitored_lanes.update(opps)
 
-      targets = self._collect_inflow_signal_indices(monitored_lanes)
+      targets = self._collect_inflow_signal_indices(
+          monitored_lanes, verbose=True
+      )
       for tls_id, idxs in targets.items():
+        if not idxs:
+          continue
+
         if tls_id not in self._locked_signals:
           self._locked_signals[tls_id] = SignalLockRecord(
               remaining=self.hold_steps,
@@ -191,7 +170,7 @@ class SupervisoryMonitor:
               "lanes": sorted(monitored_lanes),
           })
           print(
-              f"🛡️ [監視層:赤固定開始] Step {current_step} | TLS '{tls_id}' "
+              f"🛡️ [監視層:赤固定成功] Step {current_step} | TLS '{tls_id}' "
               f"| links={sorted(idxs)} | acc={sorted(accident_lanes)} "
               f"| opp={opp_map}"
           )
@@ -199,28 +178,34 @@ class SupervisoryMonitor:
           record = self._locked_signals[tls_id]
           record.indices |= idxs
           record.lanes |= monitored_lanes
-          record.remaining = self.hold_steps
 
-    expired: list[str] = []
+    # 今回の事故レーン状態を記憶
+    self._last_accident_lanes = set(accident_lanes)
+
+    # ロック中の信号機に対して、毎ティック赤('r')を上書きし続ける（無出力）
+    resolved_tls: list[str] = []
     for tls_id, record in self._locked_signals.items():
-      if record.remaining > 0:
-        try:
-          state_chars = list(traci.trafficlight.getRedYellowGreenState(tls_id))
-          for idx in record.indices:
-            if 0 <= idx < len(state_chars):
-              state_chars[idx] = "r"
-          traci.trafficlight.setRedYellowGreenState(tls_id, "".join(state_chars))
-          record.remaining -= 1
-        except traci.exceptions.TraCIException:
-          expired.append(tls_id)
-      else:
-        expired.append(tls_id)
+      # 監視対象レーンから事故が解消していたら解除リストへ
+      if not (record.lanes & accident_lanes):
+        resolved_tls.append(tls_id)
+        continue
 
-    for tls_id in expired:
-      del self._locked_signals[tls_id]
-      self.event_logs.append({
-          "step": current_step,
-          "event": "lock_release",
-          "tls_id": tls_id,
-      })
-      print(f"🛡️ [監視層:赤固定解除] Step {current_step} | TLS '{tls_id}'")
+      try:
+        state_chars = list(traci.trafficlight.getRedYellowGreenState(tls_id))
+        for idx in record.indices:
+          if 0 <= idx < len(state_chars):
+            state_chars[idx] = "r"
+        traci.trafficlight.setRedYellowGreenState(tls_id, "".join(state_chars))
+      except traci.exceptions.TraCIException:
+        resolved_tls.append(tls_id)
+
+    # 事故解消時のみ解除を実行して1回だけ出力
+    for tls_id in resolved_tls:
+      if tls_id in self._locked_signals:
+        del self._locked_signals[tls_id]
+        self.event_logs.append({
+            "step": current_step,
+            "event": "lock_release",
+            "tls_id": tls_id,
+        })
+        print(f"🟢 [監視層:赤固定解除成功] Step {current_step} | TLS '{tls_id}'")
